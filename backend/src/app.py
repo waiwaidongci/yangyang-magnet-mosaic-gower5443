@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, reviews, reinspection, runs
 from src.security import require
 
 
@@ -41,6 +41,17 @@ app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
 for router in (auth.router, datasets.router, runs.router, reviews.router):
     app.include_router(router, prefix="/api")
+# 复拣台标样工作流：主口径 /api/reinspection，并保留若干同义挂载便于交接/回读。
+for prefix in (
+    "/api/reinspection",
+    "/api/recheck-bench",
+    "/api/recheck",
+    "/api/reference-standards",
+    "/api/standards",
+    "/api/standard-samples",
+):
+    app.include_router(reinspection.router, prefix=prefix)
+app.include_router(reinspection.nested_router, prefix="/api")
 
 
 @app.get("/healthz", tags=["Operations"])
@@ -60,6 +71,21 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": contract.RULE, "handoff_route": "/api/runs/{run_id}/release/magnet-sort-baskets",
+        "reinspection": {
+            "prefix": "/api/reinspection",
+            "routes": [
+                "POST /plans", "GET /plans", "GET /plans/{plan_id}",
+                "POST /plans/{plan_id}/supplements",
+                "POST /signs", "GET /signs", "GET /signs/{sign_id}",
+                "POST /damage-reports", "GET /damage-reports",
+                "GET /standards", "GET /recheck-queue",
+            ],
+            "nested_route": "POST/GET /api/runs/{run_id}/standard-plans",
+            "alias_prefixes": ["/api/recheck-bench", "/api/recheck", "/api/reference-standards",
+                               "/api/standards", "/api/standard-samples"],
+            "required_same_family_standards": 2,
+            "seed_approved_run_key": "seed-m17-approved-cut-distance-0.26",
+        },
     }
 
 

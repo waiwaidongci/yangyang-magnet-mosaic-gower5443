@@ -53,6 +53,30 @@ Gower 距离使用拟合集数值范围缩放两个尺寸差值，类别不同�
 
 `capacity` 计可用回收篮数，优先分给可收件较多的兼容家族。每篮附代表件与按墙板分布的可拆卸部件清单；尺寸和材质不够匹配的可拆件转手工复拣，不能拆的原位件仅计数。验收可比较容量 0、5，检查篮间部件不重复，标签保持原位的部件无论容量均不会占篮。
 
+## 复拣台标样借调与签验
+
+复拣台沿用**已批准运行**（`reviews.verdict=approve`）的 Gower 距离尺度：同一套拟合集数值范围与运行参数 `cut_distance`（演示默认 0.26）。标样只能取自该次分群的**完好拟合件**（层次拟合参考集、属于保留的 B1…Bn 家族）。选样是一个精确的最小双覆盖问题：按家族分别求解，使每件待检件都有至少两块**同族**标样与它的两两 Gower 距离不超过距离线；求解器返回全局件数最少、且按件 ID 字典序最小的借用清单（`src/domain/standards.py`，随机小实例与暴力枚举对拍通过）。任一件凑不齐两块时计划落为 `blocked` 并返回 `409 coverage_infeasible`（响应体带完整计划与 `unsatisfied_piece_ids`），**不开检**；默认待检清单是交接里的 `manual_sort` 件（演示数据中 `la-piece-012`、`la-piece-073` 是刻意的远距离异构件，默认口径即不可行），也可在 `piece_ids` 中显式指定待检件。
+
+完整生命周期（主前缀 `/api/reinspection`，均需登录，演示三账号均可操作）：
+
+1. `POST /api/reinspection/plans`，body `{"run_id": ..., "piece_ids": ["la-piece-010", ...]?}`（不传则用获批交接的 `review_ids`）→ 201 计划详情：`standards`（借用标样与当前完好状态）、`coverage`（每件的覆盖标样、距离、可用数）、`selected_by_family`、`minimum_standard_count`。嵌套同义入口 `POST /api/runs/{run_id}/standard-plans`、`GET /api/runs/{run_id}/standard-plans`。
+2. 验件时 `POST /api/reinspection/signs`：`{"plan_id", "signed_at"?: ISO时间, "note"?, "comparisons":[{"piece_id":"待检件ID","standard_piece_ids":["当场比过的合格标样ID", ...]}]}`。服务端逐对复核同族且距离在线内，否则 `422`（`family_mismatch` / `comparison_outside_distance_line` / `standard_not_borrowed`）；比对记录不可变。`signed_at` 可显式给出，便于按现场时间记账。
+3. 晚到报损 `POST /api/reinspection/damage-reports`：用 `standard_id`，或 `piece_id`（可带 `run_id`/`plan_id` 消歧）定位标样；必须给 `damaged_at`（**实际损坏时间**），`reported_at` 缺省为登记时刻。事务内锁定标样行，按实际损坏时间重算所有涉及原签。
+4. 判定口径：某块标样在签验当时完好，当且仅当不存在 `damaged_at <= signed_at` 的报损。每件待检件在原签记录的比对标样中，当时完好的去重数 ≥ 2 则该件 `retained`（原签保留）；否则 `returned` 并进入 `GET /api/reinspection/recheck-queue`（可用 `status=pending|resolved`、`run_id`、`plan_id` 过滤）。签级状态为 `retained` / `partially_returned` / `returned`。损坏发生在签验之后不推翻原签，但该样 `intact_now=false`，不再能用于新计划。
+5. 补借 `POST /api/reinspection/plans/{id}/supplements`：`{"piece_ids":[...]?}` 显式登记补借拟合件，或留空由系统按当前完好标样重求最少覆盖并补齐；补借样标记 `origin=supplemental`。**补借样不会写入旧签**，必须再 `POST /api/reinspection/signs` 做一次新的当场比对，新签通过后队列中该件注销；旧签回读结论保持不变。
+6. 回读 `GET /api/reinspection/signs/{id}` 返回原签头、每件的比对明细、`used_standards`（原签用过的全部标样，含每条报损、`intact_at_sign` 与 `intact_now/valid_now`）、各件当时完好数与判定、`recheck_piece_ids`；`GET /api/reinspection/standards` 是标样台账。
+
+并发：签验事务对所引用标样 `SELECT ... FOR UPDATE`（按 ID 排序），报损事务先锁标样行再重算原签，配合死锁/序列化失败重试；回读在事务内由不可变 `sign_comparisons` 与 `damage_reports` 实时重算，因此签验与报损并发提交后，回读到的“用过哪些样、现在作不作数”与库内判定始终一致（已用 16/12 线程 HTTP 竞态压测验证）。
+
+路径同义挂载：`/api/recheck-bench`、`/api/recheck`、`/api/reference-standards`、`/api/standards`、`/api/standard-samples` 下的同名子路由；签验/报损另有 `/verifications`、`/loss-reports`、`/physical-standards` 别名。`GET /api/workflow` 的 `reinspection` 字段列出全部入口。`SEED_DEMO=true` 首次启动还会幂等准备一个已批准的演示分群（请求键 `seed-m17-approved-cut-distance-0.26`，cut 0.26，`holdout_compatible_share=1.0`），可直接用它走通上述流程；领域规则单测在 `backend/tests/test_standards_domain.py`（`cd backend && python -m pytest`）。
+
+```bash
+# 以 analyst 登录后，用种子批准运行创建显式待检计划（待检件可从同家族留出件中挑选）
+curl --fail http://127.0.0.1:18334/api/reinspection/plans \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"run_id":"<seed-approved-run-id>","piece_ids":["la-piece-010","la-piece-063"]}'
+```
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -71,8 +95,8 @@ Gower 距离使用拟合集数值范围缩放两个尺寸差值，类别不同�
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本；`domain/standards.py` 是复拣台最少双覆盖选样与签验时效规则的纯逻辑。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；复拣台标样子系统为 `routes/reinspection.py`、`schemas/standards.py`、`services/reinspection.py`、`models/standards.py`，表结构在 `migrations/002_standards.sql`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
